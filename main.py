@@ -1938,15 +1938,24 @@ class SpeechLessonsPlugin(Star):
     def _embedding_provider_options(self) -> list[dict[str, Any]]:
         """列出 AstrBot 里已配置好的 embedding 模型，供面板下拉快速选择。"""
         out: list[dict[str, Any]] = []
+        insts: list[Any] = []
         try:
-            manager = getattr(self.context, "provider_manager", None)
-            insts = list(getattr(manager, "embedding_provider_insts", []) or [])
+            getter = getattr(self.context, "get_all_embedding_providers", None)
+            if callable(getter):
+                insts = list(getter() or [])
+            else:
+                manager = getattr(self.context, "provider_manager", None)
+                insts = list(getattr(manager, "embedding_provider_insts", []) or [])
         except Exception as exc:  # noqa: BLE001
             logger.debug("[speech_lessons] 枚举 embedding provider 失败: %s", exc)
             insts = []
         for inst in insts:
             cfg = getattr(inst, "provider_config", {}) or {}
             pid = str(cfg.get("id") or "").strip()
+            if not pid:
+                meta = getattr(inst, "meta", None)
+                if callable(meta):
+                    pid = str(getattr(meta(), "id", "") or "").strip()
             model = str(cfg.get("embedding_model") or cfg.get("model") or "").strip()
             try:
                 dim = int(inst.get_dim())
@@ -1976,9 +1985,14 @@ class SpeechLessonsPlugin(Star):
     def _chat_provider_options(self) -> list[dict[str, Any]]:
         """列出 AstrBot 里已配置的对话模型（提炼说话卡时可指定用哪个）。"""
         out: list[dict[str, Any]] = []
+        insts: list[Any] = []
         try:
-            manager = getattr(self.context, "provider_manager", None)
-            insts = list(getattr(manager, "provider_insts", []) or [])
+            getter = getattr(self.context, "get_all_providers", None)
+            if callable(getter):
+                insts = list(getter() or [])
+            else:
+                manager = getattr(self.context, "provider_manager", None)
+                insts = list(getattr(manager, "provider_insts", []) or [])
         except Exception as exc:  # noqa: BLE001
             logger.debug("[speech_lessons] 枚举对话 provider 失败: %s", exc)
             insts = []
@@ -1986,17 +2000,29 @@ class SpeechLessonsPlugin(Star):
             cfg = getattr(inst, "provider_config", {}) or {}
             pid = str(cfg.get("id") or "").strip()
             if not pid:
+                meta = getattr(inst, "meta", None)
+                if callable(meta):
+                    pid = str(getattr(meta(), "id", "") or "").strip()
+            if not pid:
                 continue
             model = str(cfg.get("model") or cfg.get("chat_model") or "").strip()
             label = f"{pid} · {model}" if model else pid
             out.append({"id": pid, "model": model, "label": label})
         return out
 
-    def _default_chat_provider_label(self) -> str:
+    async def _default_chat_provider_label(self) -> str:
         """返回 AstrBot 当前默认对话模型的展示标签（仅用于面板提示）。"""
         try:
-            manager = getattr(self.context, "provider_manager", None)
-            inst = getattr(manager, "curr_provider_inst", None)
+            inst = None
+            async_getter = getattr(self.context, "get_using_provider_async", None)
+            if callable(async_getter):
+                try:
+                    inst = await async_getter("")
+                except Exception:  # noqa: BLE001
+                    inst = None
+            if inst is None:
+                manager = getattr(self.context, "provider_manager", None)
+                inst = getattr(manager, "curr_provider_inst", None)
             if inst is None:
                 return ""
             cfg = getattr(inst, "provider_config", {}) or {}
@@ -2019,7 +2045,7 @@ class SpeechLessonsPlugin(Star):
                     "ok": True,
                     "providers": self._embedding_provider_options(),
                     "chat_providers": self._chat_provider_options(),
-                    "default_chat_provider": self._default_chat_provider_label(),
+                    "default_chat_provider": await self._default_chat_provider_label(),
                 }
             )
         except Exception as exc:  # noqa: BLE001
@@ -2036,7 +2062,7 @@ class SpeechLessonsPlugin(Star):
                     "embedding": self.embed.status(),
                     "providers": self._embedding_provider_options(),
                     "chat_providers": self._chat_provider_options(),
-                    "default_chat_provider": self._default_chat_provider_label(),
+                    "default_chat_provider": await self._default_chat_provider_label(),
                     "vector_cards": self.store.vector_count(self.embed.model_label()),
                 }
             )

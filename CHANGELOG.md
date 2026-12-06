@@ -3,6 +3,15 @@
 > 完整迭代记录。本文件同时显示在 AstrBot 面板「插件详情 → 更新日志」。
 > 作者：VPDALPHD，DS_CHAN，Astra ｜ 许可证：MIT
 
+## v2.6.6（2026-12-06）
+
+### AstrBot v4.30.3 适配
+
+- 插件视图规范化与标题适配：将视图目录从 `views/说话卡/` 规范为 `views/panel/`，并在 `metadata.yaml` 中声明 `views`（`name: panel`、`target: plugin_page`、`title: 说话卡`）与 `category: ai_context`，通过 AstrBot v4.30.3 `ViewSpec` 校验并在侧边栏正确展示「说话卡」而非目录名，同时保持兼容 AstrBot `>=4.24.2,<5`。
+- 路径令牌兼容核查：面板样式、脚本与字体全部使用相对路径，自动继承 AstrBot v4.30+ 的 `/_t/<token>/` 受限路径令牌，不调用 `auth_token` 也不在 URL 中拼接会话 JWT。
+- Provider 读取加固：对话模型与向量模型枚举、默认对话模型展示与向量 Provider 查找改为优先使用 AstrBot 公开 `Context` API（`get_all_providers` / `get_all_embedding_providers` / `get_provider_by_id` / `get_using_provider_async`），旧版环境自动回退 `provider_manager`。
+- 新增兼容性回归测试 `tests/test_astrbot_compat.py`，在真实 AstrBot v4.30.3 环境下完成 `ViewSpec`、`PluginPageService` 令牌路径渲染、前端相对路径安全检查、临时上下文注入与双版本 Provider 查找校验。
+
 ## v2.6.5（2026-11-28）
 
 ### 可视化面板与设置

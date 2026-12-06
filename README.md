@@ -22,7 +22,7 @@
 - **删**：先「归档」（可恢复，等同聊天里的 `/教 删 N`），再点一次「删除」才真正抹掉（4 秒内二次确认）
 - 顶部统计：生效中 / 已归档 / 注入总次数 / 平均权重 / 反馈 👍👎
 
-实现方式就是官方那套：`views/说话卡/` + `context.register_web_api()`，页面通过
+实现方式就是官方那套：`views/panel/` + `metadata.yaml` 声明 `views` + `context.register_web_api()`，页面通过
 `window.AstrBotPluginView` bridge 调后端，跟随面板深浅色主题。
 
 后端接口（都在 `/astrbot_plugin_speech_lessons/` 下）：

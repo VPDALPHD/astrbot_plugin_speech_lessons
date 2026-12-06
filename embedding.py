@@ -297,24 +297,36 @@ class EmbeddingService:
             return None
 
     async def _find_provider(self) -> Any:
-        try:
-            manager = getattr(self.plugin.context, "provider_manager", None)
-        except Exception:
-            manager = None
-        if manager is None:
+        context = getattr(self.plugin, "context", None)
+        if context is None:
             return None
         wanted = self._astrbot_provider_id()
-        getter = getattr(manager, "get_provider_by_id", None)
-        if wanted and callable(getter):
-            try:
-                result = getter(wanted)
-                if hasattr(result, "__await__"):
-                    result = await result
-                if result is not None:
-                    return result
-            except Exception:
-                pass
-        insts = getattr(manager, "embedding_provider_insts", None)
-        if isinstance(insts, list) and insts:
-            return insts[0]
+        if wanted:
+            for owner in (context, getattr(context, "provider_manager", None)):
+                getter = getattr(owner, "get_provider_by_id", None)
+                if not callable(getter):
+                    continue
+                try:
+                    result = getter(wanted)
+                    if hasattr(result, "__await__"):
+                        result = await result
+                    if result is not None:
+                        return result
+                except Exception:
+                    pass
+        try:
+            list_getter = getattr(context, "get_all_embedding_providers", None)
+            if callable(list_getter):
+                insts = list(list_getter() or [])
+                if insts:
+                    return insts[0]
+        except Exception:
+            pass
+        try:
+            manager = getattr(context, "provider_manager", None)
+            insts = getattr(manager, "embedding_provider_insts", None)
+            if isinstance(insts, list) and insts:
+                return insts[0]
+        except Exception:
+            pass
         return None
