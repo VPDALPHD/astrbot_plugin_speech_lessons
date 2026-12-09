@@ -12,7 +12,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from dataclasses import replace
 import json
+import math
 import os
 import re
 import time
@@ -55,7 +58,7 @@ INJECT_HEADER = "【平时记下的接话手感 · 口气参考】"
 # 「人类伪装指南」= 一本可以翻的书：每页是若干条「我」的第一人称口语条目，
 # Recent observations and matching older entries share one chat budget.
 BOOK_HEADER = "【人类伪装指南 · 我的指南书】"
-BOOK_RECENT_TAG = "—— 最近写的条目 ——"
+BOOK_RECENT_TAG = "—— 眼下记得的观察 ——"
 BOOK_MATCH_TAG = "—— 想起的旧条目 ——"
 BOOK_FOOTER = (
     "（这是我自己平时观察人类写下的笔记，里面的「我」就是我本人，标着「批注」的是我当时留给自己的随感。"
@@ -66,6 +69,23 @@ MAX_TASK_KEEP = 16
 REPLY_CACHE_TTL = 1800.0
 REPLY_CACHE_MAX = 64
 CLAIM_TTL = 240.0
+
+# Related conversational situations can evoke the same observation.
+_SCENE_GROUPS = (
+    {"夸奖", "表扬", "被夸", "称赞"}, {"难过", "伤心", "心酸"},
+    {"冷场", "尴尬"}, {"误点", "晚点"}, {"加班", "赶工"},
+)
+_WEAK_CUES = {"我在", "刚才", "别人", "对方", "对面", "有人", "一句", "可以", "他说", "她说"}
+_FOLLOWUP = re.compile(r"(?:然后呢|再说说|细说|什么意思|接着说|刚才那句|你刚才说的)[呢呀啊吗？?！!。…\s]*")
+
+
+def _retention(now, learned, half_life_days):
+    return 0.5 ** (max(0, now - learned) / (86400 * half_life_days)) if learned else 0.0
+
+
+def _cue_support(query, features, frequencies):
+    evidence = sum(1 / math.sqrt(frequencies[g]) for g in sorted(query & features))
+    return 1 - math.exp(-0.8 * evidence)
 
 # 向量自动分类说话卡标签的内置候选语义原型（会与已有卡片标签合并参与相似度匹配）
 CARD_TAG_PROTOTYPES: dict[str, str] = {
@@ -108,9 +128,9 @@ CONFIG_FIELDS = [
     {"key": "guide_max_chars", "label": "每轮读书字数上限", "type": "int", "default": 8000,
      "group": "人类伪装指南", "min": 200, "max": 20000,
      "hint": "最近观察优先，超预算时按完整条目取舍。"},
-    {"key": "guide_inject_entries", "label": "每轮读最近几条观察", "type": "int", "default": 30,
+    {"key": "guide_inject_entries", "label": "近期观察候选上限", "type": "int", "default": 30,
      "group": "人类伪装指南", "min": 1, "max": 200,
-     "hint": "从可见的有效观察中取最近 N 条，期间的批注随读。"},
+     "hint": "从近期候选中按本轮线索和记忆强度挑选，观察与批注合计不超过此数。"},
     {"key": "guide_recall_entries", "label": "最多召回几条旧观察", "type": "int", "default": 3,
      "group": "人类伪装指南", "min": 0, "max": 30,
      "hint": "在最近条目之外按关键词匹配，0 表示关闭旧观察召回。"},
@@ -347,10 +367,16 @@ class SpeechLessonsPlugin(Star):
 
     def _guide_source_filter(self):
         """Exclude protected groups even when recording all conversations."""
+        from astrbot.core.ephemeral_group_policy import ephemeral_session
+
         predicate = self._configured_guide_source_filter()
         def allowed(origin):
             parts = str(origin or "").rsplit(":", 2)
-            return not (len(parts) == 3 and parts[1] == "GroupMessage" and contacts_only_group(parts[2])) and predicate(origin)
+            return (
+                not ephemeral_session(origin)
+                and not (len(parts) == 3 and parts[1] == "GroupMessage" and contacts_only_group(parts[2]))
+                and predicate(origin)
+            )
         return allowed
 
     def _configured_guide_source_filter(self):
@@ -897,20 +923,30 @@ class SpeechLessonsPlugin(Star):
             return
         cards = event.get_extra("speech_lessons_injected_cards", [])
         event.set_extra("speech_lessons_injected_cards", [])
-        if cards:
-            try:
-                self.store.touch([card.id for card in cards])
-            except Exception as exc:
-                logger.debug("Could not record speech card usage: %s", exc)
+        observations = event.get_extra("speech_lessons_guide_entries", [])
+        event.set_extra("speech_lessons_guide_entries", [])
         result = event.get_result()
         text = self._clean_reply(result.get_plain_text()) if result else ""
+        if text:
+            self._remember_text(umo, text)
+            words = set(self._query_grams(text))
+            spoken = []
+            for row in observations:
+                cues = set(self._query_grams(row["text"]))
+                if len(cues) >= 4 and len(cues & words) >= 0.75 * len(cues):
+                    spoken.append(row)
+            if spoken:
+                self.store.rehearse_spoken_entries(spoken)
+            used = [card.id for card in cards if len(norm_key(card.good)) >= 2
+                    and norm_key(card.good) in norm_key(text)]
+            if used:
+                self.store.touch(used)
         self._sent_card_replies.pop(umo, None)
         if cards and text:
             if len(self._sent_card_replies) >= REPLY_CACHE_MAX:
                 oldest = min(self._sent_card_replies, key=lambda key: self._sent_card_replies[key][2])
                 self._sent_card_replies.pop(oldest)
             self._sent_card_replies[umo] = (text, cards, time.time())
-            self._remember_text(umo, text)
 
     @staticmethod
     def _clean_reply(text: str) -> str:
@@ -1091,50 +1127,73 @@ class SpeechLessonsPlugin(Star):
         self._vector_cache_at = now
         return self._vector_cache
 
-    def _pick_cards(self, current_text: str, query_vec: list[float] | None = None):
-        now = time.time()
-        cards = self.store.active(limit=int(self._cfg("scan_cards", 200)))
-        if not cards:
+    @classmethod
+    def _recall_cues(cls, text):
+        cues = set(cls._query_grams(text)) - _WEAK_CUES
+        for group in _SCENE_GROUPS:
+            if cues & group:
+                cues.difference_update(group)
+                cues.add("@" + min(group))
+        return cues
+
+    def _pick_cards(self, current_text: str, query_vec: list[float] | None = None, *,
+                    recent_reply="", sources=None):
+        text = str(current_text or "").strip()
+        if not text:
             return []
-        text = current_text or ""
+        now = time.time()
+        cards = self.store.active(limit=int(self._cfg("scan_cards", 200)), recent_pool=True)
+        followup = bool(recent_reply and _FOLLOWUP.fullmatch(text))
+        cue_text = text + "\n" + recent_reply if followup else text
+        query = self._recall_cues(cue_text)
+        features = [self._recall_cues(card.scene) | self._recall_cues(" ".join(card.tags)) for card in cards]
+        frequencies = Counter(c for cues in features for c in cues)
         vectors = self._card_vectors() if query_vec else {}
         boost = self.embed.pick_boost() if query_vec else 0.0
-
-        normalized = norm_key(text).lower()
-        query_grams = set(self._query_grams(text))
+        normalized = norm_key(cue_text).casefold()
+        prior = "" if followup else norm_key(recent_reply)
         candidates = []
-        for card in cards:
-            scene_grams = set(self._query_grams(card.scene))
-            overlap = query_grams & scene_grams
-            scene = norm_key(card.scene).lower()
-            good = norm_key(card.good).lower()
-            tag_match = any(
-                len(tag) >= 2 and tag in normalized
-                for tag in (norm_key(str(tag)).lower() for tag in card.tags)
-            )
-            lexical = (
-                tag_match
-                or (len(scene) >= 2 and scene in normalized)
-                or (len(good) >= 4 and good in normalized)
-                or len(overlap) >= 2
-            )
-            vec = vectors.get(int(card.id))
-            semantic = cosine(query_vec, vec) if query_vec and vec else 0.0
-            if not lexical and semantic < 0.5:
+        for card, cues in zip(cards, features):
+            cue = _cue_support(query, cues, frequencies)
+            # A verbatim situation or a quoted example is stronger than a shared tag.
+            for explicit in (card.scene, card.good):
+                phrase = norm_key(explicit).casefold()
+                if len(phrase) >= 4 and phrase in normalized:
+                    cue = 1.0
+            vec = vectors.get(card.id)
+            semantic = max(0.0, cosine(query_vec, vec)) if query_vec and vec else 0.0
+            # A housekeeping update or a prompt exposure is not a learning event.
+            reviewed = card.next_review_at - card.review_interval * 86400 if card.review_reps else 0
+            strength = _retention(now, max(card.learned_at, card.created_at, reviewed),
+                                  5.0 + min(25.0, card.review_interval))
+            activation = max(cue, semantic) * (0.56 + 0.44 * strength)
+            if activation < 0.49:
                 continue
-            relevance = (0.6 if lexical else 0.0) + boost * max(0.0, semantic)
-            review = 0.3 if card.next_review_at and card.next_review_at <= now else 0.0
-            candidates.append((relevance + card.weight + review, card))
+            example = norm_key(card.good)
+            cooling = 0.20 if len(example) >= 3 and example in prior else 0.0
+            if activation - cooling < 0.49:
+                continue
+            rank = activation - cooling + 0.05 * min(3, card.weight) + 0.06 * boost * semantic
+            # Keep the learned scene and rule together. Faded examples are absent
+            # from this request only; the archived source retains both examples.
+            source = card
+            if strength < 0.25:
+                if not card.principle:
+                    continue
+                card = replace(card, bad="", good="")
+            candidates.append((rank, card, source))
 
         candidates.sort(key=lambda entry: entry[0], reverse=True)
         limit = int(self._cfg("inject_max_cards", 3))
         budget = int(self._cfg("inject_max_chars", 900))
         picked: list[Any] = []
-        for _, card in candidates:
+        for _, card, source in candidates:
             if len(picked) >= limit:
                 break
             if len(self._render_inject_block([*picked, card], "")) <= budget:
                 picked.append(card)
+                if sources is not None:
+                    sources.append(source)
         return picked
 
     # -------------------------------------- 人类伪装指南（指南 + 日记双轨）
@@ -1249,15 +1308,48 @@ class SpeechLessonsPlugin(Star):
                 logger.warning("[speech_lessons] Journal classification will retry: %s", exc)
             await asyncio.sleep(delay)
 
-    def _visible_entries(self):
-        return self.store.guide_snapshot(self._record_scope() == "interaction")
+    def _visible_entries(self, *, memory=False):
+        return self.store.guide_snapshot(self._record_scope() == "interaction", memory=memory)
 
-    def _recent_entries(self, entries):
+    def _guide_recall(self, entries, text, recent_reply=""):
+        """Rank available observations and return the older pool for optional vector lookup."""
         limit = max(1, int(self._cfg("guide_inject_entries", 30)))
-        active = sorted((r for r in entries if r["kind"] != "struck"), key=lambda r: r["written"])
-        items = [r for r in active if r["kind"] == "item"][-limit:]
-        cutoff = items[0]["written"] if len(items) == limit else 0
-        return [r for r in active if r["written"] >= cutoff]
+        old_limit = max(0, int(self._cfg("guide_recall_entries", 3)))
+        def reinforced_at(row):
+            return max(row["updated_at"], row["spoken_at"] if row["spoken_reps"] >= 2 else 0)
+
+        active = sorted((r for r in entries if r["kind"] != "struck"),
+                        key=lambda r: (reinforced_at(r), r["written"]), reverse=True)
+        recent_items = [r for r in active if r["kind"] == "item"][:limit]
+        cutoff = reinforced_at(recent_items[-1]) if len(recent_items) == limit else 0
+        recent_ids = {r["id"] for r in recent_items}
+        followup = bool(recent_reply and _FOLLOWUP.fullmatch(text.strip()))
+        query = self._recall_cues(text + "\n" + recent_reply if followup else text)
+        features = [self._recall_cues(r["text"]) for r in active]
+        frequencies = Counter(c for cues in features for c in cues)
+        prior = set() if followup else set(self._query_grams(recent_reply))
+        now = time.time()
+        fresh, old, vector_pool = [], [], []
+        for row, cues in zip(active, features):
+            reps = row["spoken_reps"]
+            learned = reinforced_at(row)
+            strength = _retention(now, learned, 3.0 + min(12, max(0, reps - 1) * 2))
+            is_recent = strength >= 0.25 and (row["id"] in recent_ids or
+                (row["kind"] == "note" and learned >= cutoff))
+            if not is_recent and row["kind"] != "item":
+                continue
+            words = set(self._query_grams(row["text"]))
+            cooling = 0.20 if len(words) >= 3 and len(words & prior) >= 0.70 * len(words) else 0.0
+            accessibility = 0.56 + 0.44 * strength
+            if not is_recent:
+                vector_pool.append((row, accessibility, cooling))
+            cue = _cue_support(query, cues, frequencies)
+            score = cue * accessibility - cooling
+            if score >= 0.49:
+                (fresh if is_recent else old).append((score, row))
+        fresh.sort(key=lambda pair: pair[0], reverse=True)
+        old.sort(key=lambda pair: pair[0], reverse=True)
+        return [r for _, r in fresh[:limit]], [r for _, r in old[:old_limit]], vector_pool
 
     def _keyword_entries(self, query, candidates, limit):
         if not query.strip() or limit <= 0:
@@ -1284,8 +1376,8 @@ class SpeechLessonsPlugin(Star):
         ranked.sort(key=lambda hit: hit[:3], reverse=True)
         return [hit[3] for hit in ranked[:limit]]
 
-    async def _entry_matches(self, query, candidates, limit, threshold):
-        matched = self._keyword_entries(query, candidates, limit)
+    async def _entry_matches(self, query, candidates, limit, threshold, *, accessibility=None):
+        matched = self._keyword_entries(query, candidates, limit) if accessibility is None else []
         if matched or not query.strip() or not limit or not self.embed.enabled:
             return matched
         candidates = [r for r in candidates if r["kind"] == "item"]
@@ -1294,8 +1386,9 @@ class SpeechLessonsPlugin(Star):
         try:
             model = self.embed.model_label()
             vectors = self.store.guide_vectors(model)
+            ordered = candidates if accessibility is not None else reversed(candidates)
             missing = list(
-                dict.fromkeys(r["text"] for r in reversed(candidates) if r["text"] not in vectors)
+                dict.fromkeys(r["text"] for r in ordered if r["text"] not in vectors)
             )[:8]
             if missing:
                 values = await self.embed.embed_many(missing)
@@ -1307,20 +1400,36 @@ class SpeechLessonsPlugin(Star):
                 ranked = [
                     (cosine(vec, vectors[r["text"]]), r) for r in candidates if r["text"] in vectors
                 ]
+                if accessibility is not None:
+                    ranked = [(score * accessibility[r["id"]][0] - accessibility[r["id"]][1], r)
+                              for score, r in ranked if score >= threshold]
+                    threshold = 0.49
                 ranked.sort(key=lambda pair: pair[0], reverse=True)
                 return [r for score, r in ranked if score >= threshold][:limit]
         except Exception as exc:
             logger.debug("[speech_lessons] Entry vector recall unavailable: %s", exc)
         return []
 
-    def _render_entries(self, recent, matched):
+    def _lookup_entries(self, query, entries, limit):
+        """Look up the visible book independently of automatic memory strength."""
+        query = query.strip()
+        if not query:
+            return []
+        if query.startswith("#") and query[1:].isascii() and query[1:].isdigit():
+            return [r for r in entries if str(r["id"]) == query[1:]]
+        exact = [r for r in reversed(entries) if query.casefold() in r["text"].casefold()]
+        if exact:
+            return exact[:limit]
+        return self._keyword_entries(query, entries, limit)
+
+    def _render_entries(self, recent, matched, selected=None):
         remaining = (
             self._journal_budget()
             - sum(map(len, (BOOK_HEADER, BOOK_RECENT_TAG, BOOK_MATCH_TAG, BOOK_FOOTER)))
             - 8
         )
         parts = [BOOK_HEADER]
-        for title, rows in ((BOOK_RECENT_TAG, list(reversed(recent))), (BOOK_MATCH_TAG, matched)):
+        for title, rows in ((BOOK_RECENT_TAG, recent), (BOOK_MATCH_TAG, matched)):
             lines = []
             for row in rows:
                 prefix = "批注 " if row["kind"] == "note" else ""
@@ -1328,38 +1437,33 @@ class SpeechLessonsPlugin(Star):
                 if len(line) + 1 <= remaining:
                     remaining -= len(line) + 1
                     lines.append(line)
+                    if selected is not None:
+                        selected.append(row)
             if lines:
-                parts += [title, *reversed(lines)] if title == BOOK_RECENT_TAG else [title, *lines]
+                parts += [title, *lines]
         return "\n".join([*parts, BOOK_FOOTER]) if len(parts) > 1 else ""
 
-    def _journal_block_sync(self, text=""):
-        if not self._enabled() or not self._journal_enabled():
+    def _journal_block_sync(self, text="", *, recent_reply="", selected=None):
+        text = str(text or "")
+        if not text.strip() or not self._enabled() or not self._journal_enabled():
             return ""
-        _, entries = self._visible_entries()
-        recent = self._recent_entries(entries)
-        ids = {r["id"] for r in recent}
-        matched = self._keyword_entries(
-            text,
-            [r for r in entries if r["id"] not in ids],
-            int(self._cfg("guide_recall_entries", 3)),
-        )
-        return self._render_entries(recent, matched)
+        _, entries = self._visible_entries(memory=True)
+        recent, matched, _ = self._guide_recall(entries, text, recent_reply)
+        return self._render_entries(recent, matched, selected)
 
     async def _journal_block(self, text):
-        if not self._enabled() or not self._journal_enabled():
+        text = str(text or "")
+        if not text.strip() or not self._enabled() or not self._journal_enabled():
             return ""
-        revision, entries = self._visible_entries()
-        recent = self._recent_entries(entries)
-        ids = {r["id"] for r in recent}
-        matched = await self._entry_matches(
-            text,
-            [r for r in entries if r["id"] not in ids],
-            int(self._cfg("guide_recall_entries", 3)),
-            float(self._cfg("guide_recall_threshold", 0.45)),
-        )
-        # A classification, edit or strike may complete while embedding is in flight.
-        current_rev, current = self._visible_entries()
-        if revision != current_rev or entries != current:
+        revision, entries = self._visible_entries(memory=True)
+        recent, matched, pool = self._guide_recall(entries, text)
+        if not matched and pool:
+            matched = await self._entry_matches(
+                text, [r for r, _, _ in pool], max(0, int(self._cfg("guide_recall_entries", 3))),
+                float(self._cfg("guide_recall_threshold", 0.45)),
+                accessibility={r["id"]: (strength, cooling) for r, strength, cooling in pool},
+            )
+        if (revision, entries) != self._visible_entries(memory=True):
             return self._journal_block_sync(text)
         return self._render_entries(recent, matched)
 
@@ -1432,7 +1536,7 @@ class SpeechLessonsPlugin(Star):
         「系统提示词 = 稳定人格」的分层。改用 req.extra_user_content_parts +
         mark_as_temp()：片段并在本轮 user 内容之后，且打上 _no_save 不落盘。
 
-        优先级：人类伪装指南**每轮必注入**（只受 guide_enabled 控制）；
+        指南按当前线索和记忆强度召回，可为空；
         说话卡受 inject_enabled 控制，按打分取前 N 张。
         """
         if not self._enabled():
@@ -1442,9 +1546,13 @@ class SpeechLessonsPlugin(Star):
             return
         blocks: list[str] = []
         picked = []
+        card_sources = []
         event.set_extra("speech_lessons_injected_cards", [])
+        event.set_extra("speech_lessons_guide_entries", [])
+        selected = []
+        recent_reply = self._last_reply_text(self._session_key(event))
 
-        guide_block = self._journal_block_sync(text)
+        guide_block = self._journal_block_sync(text, recent_reply=recent_reply, selected=selected)
         if guide_block:
             blocks.append(guide_block)
 
@@ -1484,7 +1592,7 @@ class SpeechLessonsPlugin(Star):
                     logger.debug("[speech_lessons] 选卡向量化失败: %s", exc)
                     query_vec = None
             try:
-                picked = self._pick_cards(text, query_vec=query_vec)
+                picked = self._pick_cards(text, query_vec=query_vec, recent_reply=recent_reply, sources=card_sources)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[speech_lessons] 读取说话卡失败: %s", exc)
             umo = self._session_key(event)
@@ -1497,8 +1605,10 @@ class SpeechLessonsPlugin(Star):
             return
         block = "\n\n".join(blocks)
         if self._append_temp_part(req, block):
+            if selected:
+                event.set_extra("speech_lessons_guide_entries", selected)
             if picked:
-                event.set_extra("speech_lessons_injected_cards", picked)
+                event.set_extra("speech_lessons_injected_cards", card_sources)
         else:
             logger.debug(
                 "[speech_lessons] 当前 AstrBot 不支持 extra_user_content_parts，本轮不注入"
@@ -1615,7 +1725,7 @@ class SpeechLessonsPlugin(Star):
     def render_style_block(self, text: str, *, max_chars: int = 0) -> tuple[str, list[int]]:
         """同步版：最近观察及关键词命中的旧条目（外部插件没有 await 时用这个）。
 
-        人类伪装指南会永远排在最前面（它优先级最高）；说话卡未启用/没卡时
+        有召回时，人类伪装指南排在最前面（它优先级最高）；说话卡未启用/没卡时
         只返回指南，或多个都没有时返回 ``("", [])``，调用方流程不受影响。
         想连旧页一起翻（关键词 + 语义召回），用 ``render_block_async``。
         """
@@ -1624,7 +1734,7 @@ class SpeechLessonsPlugin(Star):
     async def render_block_async(
         self, text: str, *, max_chars: int = 0
     ) -> tuple[str, list[int]]:
-        """异步版：指南书带「最近 N 条观察 + 关键词或语义命中的旧条目」，再拼说话卡。
+        """异步版：指南书带「近期想起的观察 + 强线索或语义唤起的旧条目」，再拼说话卡。
 
         给需要完整上下文的调用方（如 B 站评论/回复）用；任何异常都降级成同步版。
         """
@@ -1675,10 +1785,6 @@ class SpeechLessonsPlugin(Star):
             "场景对不上，就按当前任务自然表达。别复述示例，也别提到说话卡。"
             "说话卡只用于调整措辞，按当前任务要求的输出格式或 JSON 结构返回。）"
         )
-        try:
-            self.store.touch([card.id for card in kept])
-        except Exception:
-            pass
         if guide:
             block = f"{guide}\n\n{block}"
         return block, [int(card.id) for card in kept]
@@ -2341,7 +2447,7 @@ class SpeechLessonsPlugin(Star):
     async def page_search_journal(self):
         query = str(request.query.get("q", "")).strip()
         _, entries = self._visible_entries()
-        return json_response({"ok": True, "entries": self._keyword_entries(query, entries, 20)})
+        return json_response({"ok": True, "entries": self._lookup_entries(query, entries, 20)})
 
     async def page_delete_journal(self):
         return error_response("请在书页编辑器中删除指定条目。")
@@ -2500,13 +2606,18 @@ class SpeechLessonsPlugin(Star):
         )
 
     @filter.llm_tool(name="list_speech_styles")
-    async def list_speech_styles_tool(self, event: AstrMessageEvent) -> str | None:
+    async def list_speech_styles_tool(self, event: AstrMessageEvent, query: str = "") -> str | None:
         """查看主人教过我的说话卡清单（id + 摘要）。
 
-        什么时候调用：主人问"我教过你什么说法/你都学了什么"时。不需要任何参数。
+        主人想翻看以前教过的原话时使用。
+
+        Args:
+            query(string): 留空看清单，填关键词搜索，填 #编号 查看完整原卡（包括已归档的卡）。
         """
         if not self._is_owner(event):
             return None
+        if query.strip():
+            return self._lookup_card(query)
         cards = self.store.active(limit=30)
         if not cards:
             return "还没有任何说话卡。"
@@ -2514,6 +2625,24 @@ class SpeechLessonsPlugin(Star):
         for card in cards:
             lines.append(f"{card.id}. {learner_mod.card_line(card)}")
         return "\n".join(lines)
+
+    def _lookup_card(self, query: str) -> str:
+        query = query.strip()
+        if not query:
+            return "请填写关键词或 #编号。"
+        if re.fullmatch(r"#?[0-9]+", query):
+            digits = query.lstrip("#")
+            card = self.store.by_id(int(digits)) if len(digits) <= 18 else None
+            if not card:
+                return "没有找到这张卡。"
+            status = "已归档" if card.status == "archived" else "有效"
+            return f"#{card.id}（{status}）\n" + learner_mod.render_card(card, card.id)
+        rows, total, _ = self.store.query(status="all", keyword=query, limit=20)
+        result = [f"#{r['id']} {'[已归档] ' if r['status'] == 'archived' else ''}{learner_mod.card_line(r)}"
+                  for r in rows]
+        if total > len(rows):
+            result.append(f"共 {total} 张，可缩小关键词或在面板翻页。")
+        return "\n".join(result) or "没有找到符合条件的说话卡。"
 
     @filter.llm_tool(name="forget_speech_style")
     async def forget_speech_style_tool(
@@ -2648,7 +2777,7 @@ class SpeechLessonsPlugin(Star):
             )
 
         if act in {"search", "find", "query"}:
-            return listing(self._keyword_entries(target, entries, 12))
+            return listing(self._lookup_entries(target, entries, 12))
         if target.lstrip("#").isdecimal():
             matches = [r for r in entries if r["id"] == int(target.lstrip("#"))]
         elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", target):
@@ -2699,6 +2828,8 @@ class SpeechLessonsPlugin(Star):
             yield event.plain_result(
                 "用法：\n"
                 "/教 列表 —— 看我学会了哪些说话卡\n"
+                "/教 查 <关键词或#编号> —— 翻查说话卡原文\n"
+                "/教 查指南 <关键词或#编号> —— 私聊翻查可见的观察和批注\n"
                 "/教 学 <原话> —— 直接教一次（不必靠模型自己判断）\n"
                 "/教 删 3 —— 删掉第 3 张\n"
                 "/教 清 —— 清空全部\n"
@@ -2708,6 +2839,25 @@ class SpeechLessonsPlugin(Star):
             return
 
         action = args[0]
+
+        if action in ("查", "查卡", "search"):
+            yield event.plain_result(self._lookup_card(" ".join(args[1:])))
+            return
+
+        if action == "查指南":
+            if not event.is_private_chat():
+                yield event.plain_result("请在主人私聊里翻查指南。")
+                return
+            query = " ".join(args[1:]).strip()
+            if not query:
+                yield event.plain_result("用法：/教 查指南 <关键词或#编号>")
+                return
+            _, entries = self._visible_entries()
+            rows = self._lookup_entries(query, entries, 12)
+            kinds = {"item": "观察", "note": "批注", "struck": "已划掉"}
+            lines = [f"#{r['id']} · {r['day']} · {kinds.get(r['kind'], r['kind'])} · {r['text']}" for r in rows]
+            yield event.plain_result("\n".join(lines) or "没有找到符合条件的指南记录。")
+            return
 
         if action in ("列表", "list"):
             cards = self.store.active(limit=50)

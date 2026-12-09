@@ -822,7 +822,7 @@ async function loadBook({focusDay = "", focusId = null} = {}) {
     const sheets = bookState.sheets;
     const count = countItems(data.entries);
     $("book-cover-sub").textContent = sheets.length ? '共 ' + count + ' 条 · ' + sheets.length + ' 张' : "还没写过";
-    $("guide-meta").textContent = '最近 ' + data.inject_entries + ' 条观察及其间的批注 · 最多召回 ' + data.recall_entries + ' 条旧观察 · 上限 ' + data.limit + ' 字';
+    $("guide-meta").textContent = '近期观察候选上限 ' + data.inject_entries + ' 条，按当前话题选取 · 最多召回 ' + data.recall_entries + ' 条旧观察 · 上限 ' + data.limit + ' 字';
     const latest = data.entries.reduce((t,r) => Math.max(t,r.updated_at),0);
     $("book-updated").textContent = latest ? '最后编辑于 ' + fmtDateTime(latest) : "";
     if (!sheets.length) { renderEmptySheet(); return; }

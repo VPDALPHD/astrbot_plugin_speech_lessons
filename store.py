@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS cards (
     weight           REAL    NOT NULL DEFAULT 1.5,
     status           TEXT    NOT NULL DEFAULT 'active',
     created_at       REAL    NOT NULL,
+    learned_at       REAL    NOT NULL DEFAULT 0,
     updated_at       REAL    NOT NULL,
     last_used_at     REAL    NOT NULL DEFAULT 0,
     decay_settled_at REAL    NOT NULL DEFAULT 0,
@@ -176,6 +177,7 @@ class Card:
     feedback_down: int
     superseded_by: int
     raw_text: str
+    learned_at: float = 0.0
 
 
 class CardStore:
@@ -195,7 +197,10 @@ class CardStore:
 
     def _migrate_columns_locked(self) -> None:
         """Add missing columns to existing databases."""
+        self._conn.execute("BEGIN IMMEDIATE")
         card_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(cards)")}
+        if "learned_at" not in card_cols:
+            self._conn.execute("ALTER TABLE cards ADD COLUMN learned_at REAL NOT NULL DEFAULT 0")
         if "decay_settled_at" not in card_cols:
             self._conn.execute(
                 "ALTER TABLE cards ADD COLUMN decay_settled_at REAL NOT NULL DEFAULT 0"
@@ -296,6 +301,7 @@ class CardStore:
                         row = candidate
             if row:
                 card_id = int(row["id"])
+                self._conn.execute("UPDATE cards SET learned_at=? WHERE id=?", (now, card_id))
                 principle_text = (principle or str(row["principle"] or "")).strip()
                 if correcting:
                     self._conn.execute(
@@ -448,6 +454,7 @@ class CardStore:
             weight=float(row["weight"] or 0.0),
             status=str(row["status"] or "active"),
             created_at=float(row["created_at"] or 0),
+            learned_at=float(row["learned_at"] or row["created_at"] or 0),
             last_used_at=float(row["last_used_at"] or 0),
             use_count=int(row["use_count"] or 0),
             review_reps=int(row["review_reps"] or 0),
@@ -460,13 +467,23 @@ class CardStore:
             raw_text=str(row["raw_text"] or ""),
         )
 
-    def active(self, limit: int = 200) -> list[Card]:
+    def active(self, limit: int = 200, *, recent_pool: bool = False) -> list[Card]:
         with self._lock:
+            recent = []
+            if recent_pool and limit > 0:
+                recent = self._conn.execute(
+                    "SELECT * FROM cards WHERE status='active' ORDER BY "
+                    "MAX(created_at,learned_at,next_review_at-review_interval*86400) DESC, id DESC LIMIT ?",
+                    ((limit + 1) // 2,),
+                ).fetchall()
             rows = self._conn.execute(
                 "SELECT * FROM cards WHERE status='active' "
                 "ORDER BY weight DESC, id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+            if recent:
+                unique = {r["id"]: r for r in (*recent, *rows)}
+                rows = list(unique.values())[:limit]
             return [self._to_card(r) for r in rows]
 
     def guide_card_material(self, start: float, end: float) -> list[str]:
@@ -547,6 +564,7 @@ class CardStore:
         """面板保存。只接受白名单字段；改了 scene/bad/good 会重算指纹。"""
         sets: list[str] = []
         args: list[Any] = []
+        lesson_edits = {}
         for key in self._EDITABLE:
             if key not in fields:
                 continue
@@ -567,6 +585,8 @@ class CardStore:
                 value = str(value or "")[:400]
             sets.append(f"{key}=?")
             args.append(value)
+            if key in ("scene", "bad", "good", "principle", "tags"):
+                lesson_edits[key] = value
         if not sets:
             return False
         now = time.time()
@@ -574,10 +594,13 @@ class CardStore:
         args.append(now)
         with self._lock:
             row = self._conn.execute(
-                "SELECT scene, bad, good FROM cards WHERE id=?", (card_id,)
+                "SELECT scene, bad, good, principle, tags FROM cards WHERE id=?", (card_id,)
             ).fetchone()
             if not row:
                 return False
+            if any(row[key] != value for key, value in lesson_edits.items()):
+                sets.append("learned_at=?")
+                args.append(now)
             scene = fields.get("scene", row["scene"])
             bad = fields.get("bad", row["bad"])
             good = fields.get("good", row["good"])
@@ -795,13 +818,19 @@ class CardStore:
                 "CREATE TABLE IF NOT EXISTS guide_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
             )
             if db.execute("SELECT 1 FROM guide_state WHERE key='revision'").fetchone():
+                columns = {row[1] for row in db.execute("PRAGMA table_info(guide_entries)")}
+                if "spoken_at" not in columns:
+                    db.execute("ALTER TABLE guide_entries ADD COLUMN spoken_at REAL NOT NULL DEFAULT 0")
+                if "spoken_reps" not in columns:
+                    db.execute("ALTER TABLE guide_entries ADD COLUMN spoken_reps INTEGER NOT NULL DEFAULT 0")
                 return
             db.execute(
                 """CREATE TABLE guide_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, pos INTEGER NOT NULL, written INTEGER NOT NULL,
                 day TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0,
-                last_hit_at REAL NOT NULL DEFAULT 0)"""
+                last_hit_at REAL NOT NULL DEFAULT 0, spoken_at REAL NOT NULL DEFAULT 0,
+                spoken_reps INTEGER NOT NULL DEFAULT 0)"""
             )
             db.execute("CREATE INDEX guide_position ON guide_entries(pos)")
             db.execute("CREATE INDEX guide_date ON guide_entries(day)")
@@ -833,18 +862,30 @@ class CardStore:
             )
             db.execute("INSERT INTO guide_state VALUES ('revision',1)")
 
-    def guide_snapshot(self, interaction=False):
+    def guide_snapshot(self, interaction=False, *, memory=False):
         """Read a consistent revision and the ordered entries visible in this scope."""
         with self._lock, self._conn as db:
             db.execute("BEGIN")
             rev = db.execute("SELECT value FROM guide_state WHERE key='revision'").fetchone()[0]
+            fields = ",e.spoken_reps,e.spoken_at" if memory else ""
             rows = db.execute(
-                """SELECT e.id,e.day,e.kind,e.text,e.written,e.updated_at
+                f"""SELECT e.id,e.day,e.kind,e.text,e.written,e.updated_at{fields}
                 FROM guide_entries e LEFT JOIN journal_interaction_labels c ON c.text=e.text
                 WHERE (?=0 OR c.is_interaction=1) ORDER BY e.pos,e.id""",
                 (int(interaction),),
             ).fetchall()
             return rev, [dict(row) for row in rows]
+
+    def rehearse_spoken_entries(self, rows):
+        """Count a delivered observation at most once per twelve hours."""
+        now = time.time()
+        with self._lock, self._conn as db:
+            db.executemany(
+                """UPDATE guide_entries SET spoken_at=?, spoken_reps=spoken_reps+1
+                   WHERE id=? AND text=? AND updated_at=? AND kind!='struck'
+                   AND (spoken_reps=0 OR spoken_at<=?)""",
+                [(now, r["id"], r["text"], r["updated_at"], now - 43200) for r in rows],
+            )
 
     def guide_reviewed(self, day):
         with self._lock:
@@ -926,7 +967,7 @@ class CardStore:
                     kept.add(key)
                     if (kind, body) != (by_id[key]["kind"], by_id[key]["text"]):
                         db.execute(
-                            "UPDATE guide_entries SET kind=?,text=?,updated_at=? WHERE id=?",
+                            "UPDATE guide_entries SET kind=?,text=?,updated_at=?,spoken_reps=0,spoken_at=0 WHERE id=?",
                             (kind, body, now, key),
                         )
                 else:

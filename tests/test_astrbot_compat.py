@@ -48,7 +48,7 @@ class TestAstrBot430Compat(unittest.IsolatedAsyncioTestCase):
         view = metadata["views"][0]
         self.assertEqual(view["name"], "panel")
         self.assertEqual(view["target"], "plugin_page")
-        self.assertEqual(view["title"], "说话卡")
+        self.assertEqual(view["title"], "教我说话")
         self.assertTrue((PLUGIN_ROOT / "views" / view["name"] / "index.html").is_file())
         self.assertFalse((PLUGIN_ROOT / "views" / "说话卡").exists())
 
@@ -59,7 +59,7 @@ class TestAstrBot430Compat(unittest.IsolatedAsyncioTestCase):
         specs = [ViewSpec.model_validate(item) for item in metadata["views"]]
         self.assertEqual(
             [(spec.name, spec.target, spec.title) for spec in specs],
-            [("panel", "plugin_page", "说话卡")],
+            [("panel", "plugin_page", "教我说话")],
         )
         self.assertEqual(specs[0].entry, Path("views") / "panel" / "index.html")
 
@@ -107,7 +107,7 @@ class TestAstrBot430Compat(unittest.IsolatedAsyncioTestCase):
             locale="zh-CN",
         )
         self.assertEqual(entry["name"], "panel")
-        self.assertEqual(entry["title"], "说话卡")
+        self.assertEqual(entry["title"], "教我说话")
         self.assertEqual(entry["target"], "plugin_page")
         self.assertIn(
             "/api/v1/plugins/astrbot_plugin_speech_lessons/views/panel/_t/",
