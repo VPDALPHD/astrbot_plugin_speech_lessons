@@ -261,7 +261,7 @@
     "description": "每天定时追加观察",
     "type": "bool",
     "default": true,
-    "hint": "按日界线读取当天可见聊天，分批提炼后追加新观察。"
+    "hint": "接着上次成功的位置回看有权限读取的聊天，追加观察并核对旧记录。"
   },
   "guide_review_max_input": {
     "description": "每批聊天素材字数",
@@ -270,10 +270,10 @@
     "hint": "每批最多送入的聊天字数，超过时继续处理下一批。"
   },
   "guide_review_hour": {
-    "description": "定时写今天的时间（整点 0-23）",
+    "description": "定时总结时间（整点 0-23）",
     "type": "int",
     "default": 21,
-    "hint": "每天到这个整点后追加观察；0=凌晨，23=晚上11点。"
+    "hint": "按 AstrBot 时区执行，错过的素材会在恢复后接着处理。"
   },
   "guide_recall_entries": {
     "description": "最多召回几条旧观察",

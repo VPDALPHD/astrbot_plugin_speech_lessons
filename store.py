@@ -17,11 +17,27 @@ import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
 
+from .clock import Experience, journal_day
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_progress (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    slot TEXT NOT NULL, until_at REAL NOT NULL, last_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS guide_evidence (
+    entry_id INTEGER NOT NULL, slot TEXT NOT NULL, observed_at REAL NOT NULL,
+    action TEXT NOT NULL, prior_text TEXT, related_id INTEGER,
+    PRIMARY KEY(entry_id, slot)
+);
+CREATE TABLE IF NOT EXISTS activity_minutes (
+    minute INTEGER PRIMARY KEY, at REAL NOT NULL, day TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_day ON activity_minutes(day);
 CREATE TABLE IF NOT EXISTS cards (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     scene            TEXT    NOT NULL DEFAULT '',
@@ -147,6 +163,11 @@ def render_items_snapshot(items: Iterable[dict]) -> str:
     return "\n".join(out)
 
 
+def card_embedding_text(scene: str, good: str, principle: str, bad: str = "") -> str:
+    """Use the same semantic text for new and existing cards."""
+    return " ".join(part.strip() for part in (scene, good, principle) if part.strip()) or bad.strip()
+
+
 def card_fp(scene: str, bad: str, good: str) -> str:
     """卡片指纹：场景+反例+正例归一化后拼接，同指纹视为同一张卡。"""
     return "|".join(
@@ -181,8 +202,10 @@ class Card:
 
 
 class CardStore:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, zone=None, day_cut=0):
         self.db_path = db_path
+        self.on_guide_change = None
+        self._experience = None
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -193,7 +216,7 @@ class CardStore:
             self._migrate_columns_locked()
             self._conn.commit()
             self._archive_legacy()
-        self.journal_migrate_from_guide()
+        self.journal_migrate_from_guide(zone, day_cut)
 
     def _migrate_columns_locked(self) -> None:
         """Add missing columns to existing databases."""
@@ -377,6 +400,38 @@ class CardStore:
             self._save_vector_locked(int(card_id), vec, model, time.time())
             self._conn.commit()
         return True
+
+    def cards_missing_vectors(self, model: str, *, after_id: int, limit: int) -> list[Card]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT c.* FROM cards c
+                LEFT JOIN card_vectors v ON v.card_id=c.id AND v.model=?
+                WHERE c.status='active' AND c.id>? AND v.card_id IS NULL
+                ORDER BY c.id LIMIT ?""",
+                (model, after_id, limit),
+            ).fetchall()
+        return [self._to_card(row) for row in rows]
+
+    def save_backfilled_vectors(self, model: str, pairs: list[tuple[Card, list[float]]]) -> int:
+        """Skip cards that changed or gained a vector while the request was in flight."""
+        saved = 0
+        with self._lock, self._conn as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            for card, vector in pairs:
+                current = db.execute(
+                    """SELECT 1 FROM cards c
+                    WHERE c.id=? AND c.status='active'
+                      AND c.scene=? AND c.good=? AND c.principle=? AND c.bad=?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM card_vectors v WHERE v.card_id=c.id AND v.model=?
+                      )""",
+                    (card.id, card.scene, card.good, card.principle, card.bad, model),
+                ).fetchone()
+                if current:
+                    self._save_vector_locked(card.id, vector, model, now)
+                    saved += 1
+        return saved
 
     def vectors(self, model: str = "") -> dict[int, list[float]]:
         """取某模型下的全部向量（card_id → vec）。换模型后旧向量自动不参与比对。"""
@@ -610,6 +665,11 @@ class CardStore:
             cur = self._conn.execute(
                 f"UPDATE cards SET {', '.join(sets)} WHERE id=?", args
             )
+            vector_fields = ("scene", "good", "principle", "bad")
+            before = card_embedding_text(*(row[key] for key in vector_fields))
+            after = card_embedding_text(*(lesson_edits.get(key, row[key]) for key in vector_fields))
+            if before != after:
+                self._conn.execute("DELETE FROM card_vectors WHERE card_id=?", (card_id,))
             self._conn.commit()
             return bool(cur.rowcount)
 
@@ -711,10 +771,35 @@ class CardStore:
             self._conn.commit()
         return changed
 
+    def record_activity(self, at, day):
+        """Count up to 128 distinct owner interaction minutes per local day."""
+        with self._lock, self._conn as db:
+            added = db.execute(
+                """INSERT OR IGNORE INTO activity_minutes
+                SELECT ?,?,? WHERE (SELECT COUNT(*) FROM activity_minutes WHERE day=?) < 128""",
+                (int(at // 60), at, day, day),
+            )
+            if added.rowcount:
+                self._experience = None
+
+    def experience(self):
+        """Build the cumulative activity curve once per change."""
+        with self._lock:
+            if self._experience is None:
+                since = self._conn.execute(
+                    "SELECT value FROM guide_state WHERE key='activity_since'"
+                ).fetchone()[0]
+                minutes = self._conn.execute(
+                    "SELECT at,day FROM activity_minutes ORDER BY minute"
+                )
+                self._experience = Experience(since, minutes)
+            return self._experience
+
     def apply_idle_decay(self, per_day: float, archive_weight: float) -> int:
         """Settle only newly elapsed idle time after the first 24 hours."""
         now = time.time()
         archived = 0
+        experience = self.experience()
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             rows = self._conn.execute(
@@ -726,7 +811,7 @@ class CardStore:
                 start = max(last + 86400.0, float(row["decay_settled_at"]))
                 if now <= start:
                     continue
-                elapsed_days = (now - start) / 86400.0
+                elapsed_days = experience.elapsed(start, now) / 86400.0
                 weight = max(0.0, float(row["weight"]) - max(0.0, per_day) * elapsed_days)
                 status = "archived" if per_day > 0 and weight <= archive_weight else "active"
                 self._conn.execute(
@@ -779,7 +864,7 @@ class CardStore:
         return True
 
     # ------------------------------------------------------------ 人类伪装指南 · 日记
-    def journal_migrate_from_guide(self) -> None:
+    def journal_migrate_from_guide(self, zone=None, day_cut=0) -> None:
         """旧版「一整篇指南」迁移成第一篇日记（只迁移一次，原表保留不动）。"""
         try:
             with self._lock:
@@ -794,7 +879,7 @@ class CardStore:
             if not old or not str(old["content"] or "").strip():
                 return
             ts = float(old["updated_at"] or time.time())
-            day = time.strftime("%Y-%m-%d", time.localtime(ts))
+            day = journal_day(datetime.fromtimestamp(ts, zone), day_cut)
             with self._lock:
                 self._conn.execute(
                     "INSERT INTO journal_pages (day, content, source, created_at, updated_at)"
@@ -817,6 +902,7 @@ class CardStore:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS guide_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
             )
+            db.execute("INSERT OR IGNORE INTO guide_state VALUES ('activity_since',?)", (int(time.time()),))
             if db.execute("SELECT 1 FROM guide_state WHERE key='revision'").fetchone():
                 columns = {row[1] for row in db.execute("PRAGMA table_info(guide_entries)")}
                 if "spoken_at" not in columns:
@@ -867,7 +953,11 @@ class CardStore:
         with self._lock, self._conn as db:
             db.execute("BEGIN")
             rev = db.execute("SELECT value FROM guide_state WHERE key='revision'").fetchone()[0]
-            fields = ",e.spoken_reps,e.spoken_at" if memory else ""
+            fields = ""
+            if memory:
+                fields = """,e.spoken_reps,e.spoken_at,
+                    (SELECT MAX(observed_at) FROM guide_evidence
+                     WHERE entry_id=e.id AND action='confirm') AS confirmed_at"""
             rows = db.execute(
                 f"""SELECT e.id,e.day,e.kind,e.text,e.written,e.updated_at{fields}
                 FROM guide_entries e LEFT JOIN journal_interaction_labels c ON c.text=e.text
@@ -887,13 +977,40 @@ class CardStore:
                 [(now, r["id"], r["text"], r["updated_at"], now - 43200) for r in rows],
             )
 
-    def guide_reviewed(self, day):
-        with self._lock:
-            return bool(
-                self._conn.execute(
-                    "SELECT 1 FROM guide_state WHERE key=?", ("review:" + day,)
-                ).fetchone()
+    def claim_vector_backfill(self, day: int) -> bool:
+        """Claim this local calendar day before making any model requests."""
+        with self._lock, self._conn as db:
+            cursor = db.execute(
+                """INSERT INTO guide_state (key, value) VALUES ('vector_backfill_day', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                WHERE guide_state.value<excluded.value""",
+                (day,),
             )
+            return bool(cursor.rowcount)
+
+    def review_progress(self):
+        """Return the completed slot, exclusive cutoff and maximum seen message ID."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT slot,until_at,last_id FROM review_progress"
+            ).fetchone()
+            if row:
+                return tuple(row)
+            previous = self._conn.execute(
+                "SELECT MAX(key) FROM guide_state WHERE key LIKE 'review:____-__-__'"
+            ).fetchone()[0]
+            return (previous[7:] if previous else "", None, None)
+
+    def review_evidence(self):
+        """Summarize corroborations and exceptions without retaining private messages."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT entry_id, SUM(action='confirm') AS confirmed,
+                SUM(action!='confirm') AS contradicted,
+                MAX(CASE WHEN action='confirm' THEN observed_at END) AS last_confirmed,
+                GROUP_CONCAT(related_id) AS related FROM guide_evidence GROUP BY entry_id"""
+            )
+            return {row["entry_id"]: dict(row) for row in rows}
 
     def change_entries(
         self,
@@ -903,37 +1020,38 @@ class CardStore:
         original=(),
         revision=None,
         append=False,
-        review=False,
+        progress=None,
+        decisions=(),
         rewrite_day=False,
     ):
         """Apply one ordered edit or append transaction; stale editors cannot overwrite a concurrent change."""
         with self._lock, self._conn as db:
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute("SELECT value FROM guide_state WHERE key='revision'").fetchone()[0]
-            if (
-                review
-                and db.execute(
-                    "SELECT 1 FROM guide_state WHERE key=?", ("review:" + day,)
-                ).fetchone()
-            ):
-                return []
+            current = db.execute(
+                "SELECT value FROM guide_state WHERE key='revision'"
+            ).fetchone()[0]
+            if progress:
+                slot = progress[0]
+                completed = db.execute("SELECT slot FROM review_progress").fetchone()
+                if completed and completed[0] >= slot:
+                    return []
             if revision is not None and current != revision:
                 raise ValueError("打开编辑器后指南有更新，请重新打开编辑器后再保存。")
             if append:
                 entries = []
-                tail = db.execute("SELECT COALESCE(MAX(pos),0) FROM guide_entries").fetchone()[0]
-                seen = set(
-                    map(
-                        tuple,
-                        db.execute(
-                            "SELECT kind,text FROM guide_entries WHERE day=? AND kind!='struck'",
-                            (day,),
-                        ),
+                tail = db.execute(
+                    "SELECT COALESCE(MAX(pos),0) FROM guide_entries"
+                ).fetchone()[0]
+                seen = {
+                    (r["day"], r["kind"], r["text"])
+                    for r in db.execute(
+                        "SELECT day,kind,text FROM guide_entries WHERE kind!='struck'"
                     )
-                )
+                }
             else:
                 entries = [
-                    dict(r) for r in db.execute("SELECT * FROM guide_entries ORDER BY pos,id")
+                    dict(r)
+                    for r in db.execute("SELECT * FROM guide_entries ORDER BY pos,id")
                 ]
                 tail = 0
                 seen = set()
@@ -942,12 +1060,15 @@ class CardStore:
             if rewrite_day:
                 original = [r["id"] for r in entries if r["day"] == day]
             original = list(original)
-            if any(i not in by_id for i in original) or len(set(original)) != len(original):
+            if any(i not in by_id for i in original) or len(set(original)) != len(
+                original
+            ):
                 raise ValueError("选中的记录已变化。")
             start = positions[original[0]] if original else len(entries)
             if (
                 not rewrite_day
-                and [r["id"] for r in entries[start : start + len(original)]] != original
+                and [r["id"] for r in entries[start : start + len(original)]]
+                != original
             ):
                 raise ValueError("只能编辑连续的书页。")
             if not append and not original and entries and not rewrite_day:
@@ -955,8 +1076,11 @@ class CardStore:
             selected = set(original)
             kept = set()
             new_ids = []
-            written = db.execute("SELECT COALESCE(MAX(written),0) FROM guide_entries").fetchone()[0]
+            written = db.execute(
+                "SELECT COALESCE(MAX(written),0) FROM guide_entries"
+            ).fetchone()[0]
             now = time.time()
+            links = {}
             for row in rows:
                 kind, body, key = row["kind"], row["text"].strip(), row.get("id")
                 if kind not in ("item", "note", "struck") or not body:
@@ -966,22 +1090,43 @@ class CardStore:
                         raise ValueError("条目编号超出当前编辑范围。")
                     kept.add(key)
                     if (kind, body) != (by_id[key]["kind"], by_id[key]["text"]):
+                        if body != by_id[key]["text"]:
+                            db.execute(
+                                "DELETE FROM guide_evidence WHERE entry_id=?", (key,)
+                            )
+                            db.execute(
+                                "UPDATE guide_evidence SET related_id=NULL WHERE related_id=?",
+                                (key,),
+                            )
                         db.execute(
                             "UPDATE guide_entries SET kind=?,text=?,updated_at=?,spoken_reps=0,spoken_at=0 WHERE id=?",
                             (kind, body, now, key),
                         )
                 else:
-                    if append and (kind, body) in seen:
+                    date_key = row["day"] if progress else day
+                    if append and (date_key, kind, body) in seen:
                         continue
-                    seen.add((kind, body))
+                    seen.add((date_key, kind, body))
                     written += 1
                     key = db.execute(
                         """INSERT INTO guide_entries(pos,written,day,kind,text,created_at,updated_at)
                         VALUES(?,?,?,?,?,?,?)""",
-                        (tail + len(new_ids) + 1, written, day, kind, body, now, now),
+                        (
+                            tail + len(new_ids) + 1,
+                            written,
+                            date_key,
+                            kind,
+                            body,
+                            now,
+                            now,
+                        ),
                     ).lastrowid
+                    if progress:
+                        links[(date_key, body)] = key
                 new_ids.append(key)
-            db.executemany("DELETE FROM guide_entries WHERE id=?", [(i,) for i in selected - kept])
+            db.executemany(
+                "DELETE FROM guide_entries WHERE id=?", [(i,) for i in selected - kept]
+            )
             if not append:
                 order = [r["id"] for r in entries if r["id"] not in selected]
                 order[start:start] = new_ids
@@ -993,11 +1138,99 @@ class CardStore:
                         if key not in by_id or by_id[key]["pos"] != i
                     ],
                 )
-            if original or new_ids:
+            if selected - kept:
+                db.executemany(
+                    "DELETE FROM guide_evidence WHERE entry_id=?",
+                    [(i,) for i in selected - kept],
+                )
+                db.executemany(
+                    "UPDATE guide_evidence SET related_id=NULL WHERE related_id=?",
+                    [(i,) for i in selected - kept],
+                )
+            if append and new_ids:
+                self._position_appended(db, new_ids)
+            if progress:
+                self._commit_review(db, progress, decisions, links, now)
+            if original or new_ids or decisions:
                 db.execute("UPDATE guide_state SET value=value+1 WHERE key='revision'")
-            if review:
-                db.execute("INSERT INTO guide_state VALUES (?,1)", ("review:" + day,))
-            return new_ids
+        if (original or new_ids or decisions) and self.on_guide_change:
+            self.on_guide_change()
+        return new_ids
+
+    @staticmethod
+    def _position_appended(db, ids):
+        """Insert late observations before that day's closing notes, keeping old order."""
+        rows = db.execute(
+            "SELECT id,day,kind,pos FROM guide_entries ORDER BY pos,id"
+        ).fetchall()
+        fresh = set(ids)
+        old = [r for r in rows if r["id"] not in fresh]
+        positions = {}
+        for index, row in enumerate(old):
+            positions[row["day"]] = index + 1
+            if row["kind"] == "note":
+                positions.setdefault((row["day"], "note"), index)
+        insertions = {}
+        for row in rows:
+            if row["id"] not in fresh:
+                continue
+            day = row["day"]
+            if day not in positions:
+                positions[day] = next(
+                    (i for i, r in enumerate(old) if r["day"] > day), len(old)
+                )
+            index = positions[day]
+            if row["kind"] != "note":
+                index = positions.get((day, "note"), index)
+            insertions.setdefault(index, []).append(row)
+        ordered = []
+        for i in range(len(old) + 1):
+            ordered.extend(
+                sorted(
+                    insertions.get(i, []), key=lambda r: (r["day"], r["kind"] == "note")
+                )
+            )
+            if i < len(old):
+                ordered.append(old[i])
+        db.executemany(
+            "UPDATE guide_entries SET pos=? WHERE id=?",
+            [(i, r["id"]) for i, r in enumerate(ordered, 1) if i != r["pos"]],
+        )
+
+    @staticmethod
+    def _commit_review(db, progress, decisions, links, now):
+        """Commit verified observations and their progress within the book transaction."""
+        slot, until, highest = progress
+        for decision in decisions:
+            target = decision["target"]
+            action = decision["action"]
+            old = db.execute(
+                "SELECT text FROM guide_entries WHERE id=? AND kind='item'", (target,)
+            ).fetchone()
+            if not old or old[0] != decision["original"]:
+                raise ValueError("待修订的观察已变化，请重新读取。")
+            if action in ("update", "strike"):
+                kind = "struck" if action == "strike" else "item"
+                text = old[0] if action == "strike" else decision["text"]
+                db.execute(
+                    "UPDATE guide_entries SET kind=?,text=?,updated_at=?,spoken_reps=0,spoken_at=0 WHERE id=?",
+                    (kind, text, now, target),
+                )
+            db.execute(
+                "INSERT INTO guide_evidence VALUES (?,?,?,?,?,?)",
+                (
+                    target,
+                    slot,
+                    decision["at"],
+                    action,
+                    old[0] if action == "update" else None,
+                    links.get((decision["day"], decision["related"])),
+                ),
+            )
+        db.execute(
+            "INSERT OR REPLACE INTO review_progress VALUES (1,?,?,?)",
+            (slot, until, highest),
+        )
 
     def guide_vectors(self, model):
         with self._lock:
@@ -1008,11 +1241,29 @@ class CardStore:
                 )
             }
 
+    def guide_texts_missing_vectors(
+        self, model: str, *, after_id: int, limit: int
+    ) -> list[tuple[int, str]]:
+        """One vector per distinct observation text, independent of the display filter."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT MIN(e.id), e.text FROM guide_entries e
+                LEFT JOIN guide_embeddings v ON v.model=? AND v.text=e.text
+                WHERE e.kind='item' AND trim(e.text)<>'' AND v.text IS NULL
+                GROUP BY e.text HAVING MIN(e.id)>?
+                ORDER BY MIN(e.id) LIMIT ?""",
+                (model, after_id, limit),
+            ).fetchall()
+        return [(row[0], row[1]) for row in rows]
+
     def save_guide_vectors(self, model, pairs):
         with self._lock, self._conn as db:
             db.executemany(
-                "INSERT OR REPLACE INTO guide_embeddings VALUES (?,?,?)",
-                [(model, text, json.dumps(vec)) for text, vec in pairs if vec],
+                """INSERT OR IGNORE INTO guide_embeddings
+                SELECT ?,?,? WHERE EXISTS (
+                    SELECT 1 FROM guide_entries WHERE text=? AND kind='item'
+                )""",
+                [(model, text, json.dumps(vec), text) for text, vec in pairs if vec],
             )
 
     def journal_unclassified_texts(self, limit: int = 32) -> list[str]:
