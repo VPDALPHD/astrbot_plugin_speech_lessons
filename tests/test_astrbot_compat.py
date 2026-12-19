@@ -249,6 +249,46 @@ class TestAstrBot430Compat(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(await emb_svc._find_provider(), emb_inst)
 
+    async def test_embed_many_chunks_large_batches(self):
+        if str(PLUGIN_ROOT.parent) not in sys.path:
+            sys.path.insert(0, str(PLUGIN_ROOT.parent))
+        emb_mod = importlib.import_module("astrbot_plugin_speech_lessons.embedding")
+
+        seen_batches: list[list[str]] = []
+
+        async def _get_embeddings(batch: list[str]):
+            seen_batches.append(list(batch))
+            if len(batch) > 10:
+                raise RuntimeError("batch size exceeds provider limit of 10")
+            return [[float(idx + 1), 1.0] for idx, _ in enumerate(batch)]
+
+        emb_inst = SimpleNamespace(
+            provider_config={"id": "qwen_emb", "embedding_model": "qwen3.7-text-embedding"},
+            get_dim=lambda: 2,
+            get_embeddings=_get_embeddings,
+        )
+        plugin = SimpleNamespace(
+            context=SimpleNamespace(
+                get_all_embedding_providers=lambda: [emb_inst],
+                get_provider_by_id=lambda pid: emb_inst if pid == "qwen_emb" else None,
+            ),
+            config={"emb_enabled": True, "emb_provider_id": "qwen_emb", "emb_dim": 2},
+        )
+        svc = emb_mod.EmbeddingService(plugin)
+        texts = [f"item-{i}" for i in range(21)]
+        vectors = await svc.embed_many(texts)
+
+        self.assertEqual([len(b) for b in seen_batches], [10, 10, 1])
+        self.assertEqual(len(vectors), 21)
+        self.assertTrue(all(isinstance(v, list) and len(v) == 2 for v in vectors))
+        self.assertEqual(svc.dim, 2)
+
+        # Second call with same texts should hit in-memory cache with zero extra requests
+        before = len(seen_batches)
+        cached_vectors = await svc.embed_many(texts)
+        self.assertEqual(len(seen_batches), before)
+        self.assertEqual(cached_vectors, vectors)
+
 
 if __name__ == "__main__":
     unittest.main()

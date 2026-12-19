@@ -25,6 +25,7 @@ from astrbot.api import logger
 DEFAULT_DIM = 1024
 _CACHE_MAX = 512
 _TIMEOUT_SECONDS = 20.0
+_BATCH_SIZE = 10
 
 
 def _cfg(plugin: Any, key: str, default: Any) -> Any:
@@ -175,21 +176,23 @@ class EmbeddingService:
         if not pending:
             return results
 
-        vectors = await self._embed_remote([item[2] for item in pending])
-        if vectors is None:
-            return results
-        for (idx, key, _raw), vec in zip(pending, vectors):
-            if not vec:
+        for start in range(0, len(pending), _BATCH_SIZE):
+            chunk = pending[start : start + _BATCH_SIZE]
+            vectors = await self._embed_remote([item[2] for item in chunk])
+            if vectors is None:
                 continue
-            if not self._observed_dim:
-                # 首次拿到向量后记住真实维度：配置里填错也不会拿不同维度的向量互相比
-                self._observed_dim = len(vec)
-            results[idx] = vec
-            self._cache[key] = vec
-            if len(self._cache) > _CACHE_MAX:
-                # 简单淘汰：清掉最早的一批
-                for stale in list(self._cache.keys())[: max(1, _CACHE_MAX // 4)]:
-                    self._cache.pop(stale, None)
+            for (idx, _key, raw), vec in zip(chunk, vectors):
+                if not vec:
+                    continue
+                if not self._observed_dim:
+                    # 首次拿到向量后记住真实维度：配置里填错也不会拿不同维度的向量互相比
+                    self._observed_dim = len(vec)
+                results[idx] = vec
+                self._cache[self._key(raw)] = vec
+                if len(self._cache) > _CACHE_MAX:
+                    # 简单淘汰：清掉最早的一批
+                    for stale in list(self._cache.keys())[: max(1, _CACHE_MAX // 4)]:
+                        self._cache.pop(stale, None)
         return results
 
     def _key(self, text: str) -> str:
